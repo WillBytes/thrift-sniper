@@ -3,6 +3,7 @@
 mod colour;
 mod gui;
 mod ingest;
+mod instagram;
 mod matcher;
 mod phash;
 mod responder;
@@ -11,6 +12,7 @@ mod vision;
 
 use anyhow::Result;
 use gui::UiBridge;
+use instagram::IgDispatcher;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -32,7 +34,7 @@ fn data_dir() -> PathBuf {
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter("info,ort=warn,wgpu_hal=warn,egui_wgpu=warn,zbus=error")
+        .with_env_filter("info,ort=warn,wgpu_hal=warn,zbus=error")
         .init();
 
     let data_dir = data_dir();
@@ -51,7 +53,8 @@ fn main() -> Result<()> {
 
     let vision = VisionModel::spawn(4)?;
     let store = AppStore::open(&data_dir)?;
-    let bridge = UiBridge::new();
+    let bridge = UiBridge::new(data_dir.clone());
+    let ig_dispatcher = IgDispatcher::new();
 
     let rt = tokio::runtime::Runtime::new()?;
     let rt_handle = rt.handle().clone();
@@ -59,12 +62,24 @@ fn main() -> Result<()> {
     let bg_vision = vision.clone();
     let bg_store = store.clone();
     let bg_bridge = bridge.clone();
+    let bg_disp = ig_dispatcher.clone();
     let db_path = data_dir.join("whatsapp.db");
 
     std::thread::Builder::new()
-        .name("whatsapp-runtime".into())
+        .name("backend-runtime".into())
         .spawn(move || {
             rt.block_on(async move {
+                let ig_v = bg_vision.clone();
+                let ig_s = bg_store.clone();
+                let ig_b = bg_bridge.clone();
+                let ig_d = bg_disp.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = instagram::serve(ig_v, ig_s, ig_b.clone(), ig_d).await {
+                        error!("Instagram bridge stopped: {e}");
+                        ig_b.log(format!("Instagram bridge error: {e}"));
+                    }
+                });
+
                 if let Err(e) =
                     run_whatsapp(bg_vision, bg_store, bg_bridge.clone(), &db_path).await
                 {
@@ -74,8 +89,7 @@ fn main() -> Result<()> {
             });
         })?;
 
-    gui::run_window(bridge, store, vision, rt_handle)
-        .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
+    gui::run_window(bridge, store, vision, ig_dispatcher, rt_handle);
     Ok(())
 }
 
@@ -126,7 +140,7 @@ async fn run_whatsapp(
                     is_from_me && !chat_jid.ends_with("@g.us") && chat_user == sender_user;
 
                 if is_self_chat {
-                    ingest::handle_self_chat(&ctx, &vision, &store).await;
+                    ingest::handle_self_chat(&ctx, &vision, &store, &ui).await;
                     return;
                 }
 

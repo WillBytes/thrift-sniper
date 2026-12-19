@@ -9,6 +9,20 @@ use std::{
 };
 use tokio::sync::RwLock;
 
+fn default_reply() -> String {
+    "Quero".into()
+}
+
+fn default_token() -> String {
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        % 900_000
+        + 100_000;
+    format!("drop-{n}")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReferenceSignature {
     pub dhash: u64,
@@ -35,11 +49,17 @@ pub struct WishlistData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchConfig {
-    /// Fail-closed: empty = watch nothing.
     pub watched_chats: HashSet<String>,
     pub paused: bool,
     pub dry_run: bool,
+    #[serde(default = "default_reply")]
     pub reply_text: String,
+    #[serde(default)]
+    pub ig_auto_comment: bool,
+    #[serde(default = "default_reply")]
+    pub ig_reply_text: String,
+    #[serde(default = "default_token")]
+    pub ig_shortcut_token: String,
     pub min_delay_ms: u64,
     pub max_delay_ms: u64,
     #[serde(default)]
@@ -52,7 +72,10 @@ impl Default for WatchConfig {
             watched_chats: HashSet::new(),
             paused: false,
             dry_run: true,
-            reply_text: "Quero".into(),
+            reply_text: default_reply(),
+            ig_auto_comment: false,
+            ig_reply_text: default_reply(),
+            ig_shortcut_token: default_token(),
             min_delay_ms: 400,
             max_delay_ms: 900,
             known_chats: BTreeMap::new(),
@@ -98,9 +121,13 @@ impl AppStore {
         let wishlist_path = data_dir.join("wishlist.json");
         let config_path = data_dir.join("watch.json");
 
+        let config: WatchConfig = load_or_default(&config_path)?;
+        // Persist newly generated token immediately so it stays stable across restarts
+        let _ = save_json(&config_path, &config);
+
         Ok(Self {
             wishlist: Arc::new(RwLock::new(load_or_default(&wishlist_path)?)),
-            config: Arc::new(RwLock::new(load_or_default(&config_path)?)),
+            config: Arc::new(RwLock::new(config)),
             wishlist_path,
             config_path,
             thumbs_dir,
@@ -111,7 +138,6 @@ impl AppStore {
         self.thumbs_dir.join(format!("{id}.jpg"))
     }
 
-    /// Saves a square 96x96 thumbnail so the GUI displays actual item photos.
     pub fn save_thumbnail(&self, id: &str, img: &RgbImage) {
         let (w, h) = img.dimensions();
         let side = w.min(h).max(1);

@@ -92,6 +92,29 @@ pub fn match_visual(
     })
 }
 
+/// Returns the closest unclaimed preview's scores (for Debug mode tuning).
+pub fn closest_scores(
+    query_hash: u64,
+    query_colour: &[f32],
+    query_dino: &[f32],
+    items: &[WishlistItem],
+) -> Option<(String, u32, f32, f32)> {
+    let mut best: Option<(String, u32, f32, f32)> = None;
+
+    for item in items.iter().filter(|i| !i.claimed) {
+        for r in &item.references {
+            let h = hamming_distance(query_hash, r.dhash);
+            let c = colour_similarity(query_colour, &r.colour_hist);
+            let d = dot(query_dino, &r.dino);
+            if best.as_ref().is_none_or(|b| d > b.3) {
+                best = Some((item.label.clone(), h, c, d));
+            }
+        }
+    }
+
+    best
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }

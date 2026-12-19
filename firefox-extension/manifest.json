@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Thrift Drop Catcher (Instagram)",
+  "version": "1.0.0",
+  "description": "Spots saved thrift drop previews on Instagram using your local Thrift Drop Catcher app.",
+  "permissions": [],
+  "host_permissions": [
+    "https://www.instagram.com/*",
+    "http://127.0.0.1:8090/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://www.instagram.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

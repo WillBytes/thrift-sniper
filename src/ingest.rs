@@ -1,5 +1,7 @@
 use crate::{
-    colour, phash,
+    colour,
+    gui::UiBridge,
+    phash,
     store::{AppStore, ReferenceSignature, WishlistItem},
     vision::{self, VisionModel},
 };
@@ -7,9 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::*;
 
-pub async fn handle_self_chat(ctx: &MessageContext, vision: &VisionModel, store: &AppStore) {
+pub async fn handle_self_chat(
+    ctx: &MessageContext,
+    vision: &VisionModel,
+    store: &AppStore,
+    ui: &UiBridge,
+) {
     if let Some(img_msg) = ctx.message.image_message.as_option() {
-        ingest_photo(ctx, img_msg, vision, store).await;
+        ingest_photo(ctx, img_msg, vision, store, ui).await;
         return;
     }
 
@@ -21,16 +28,16 @@ pub async fn handle_self_chat(ctx: &MessageContext, vision: &VisionModel, store:
     match text {
         "/help" => {
             let msg = [
-                "How to use from WhatsApp:",
-                "• Forward or send any preview photo here to save it",
-                "• /on — Turn Auto-Reply ON",
-                "• /test — Test Mode (spots drops without replying)",
-                "• /off — Pause watching",
-                "• /list — See your saved previews",
-                "• /remove 1 — Remove item #1",
-                "• /clear — Clear old previews after a drop",
-                "• /chats — See group numbers",
-                "• /watch 1 or /unwatch 1 — Pick which group to watch",
+                "Commands:",
+                "Send a photo — add preview",
+                "/on — auto-reply on",
+                "/test — test mode (no replies)",
+                "/off — pause",
+                "/list — saved previews",
+                "/remove 1 — remove item 1",
+                "/clear — clear all previews",
+                "/chats — list groups",
+                "/watch 1 — watch group 1 (/unwatch 1 stops)",
             ]
                 .join("\n");
             let _ = ctx.reply(&msg).await;
@@ -42,31 +49,27 @@ pub async fn handle_self_chat(ctx: &MessageContext, vision: &VisionModel, store:
                 .into_iter()
                 .map(|(i, jid, label)| {
                     let clean = label.strip_prefix("[Group] ").unwrap_or(&label);
-                    let tag = if cfg.watched_chats.contains(&jid) { " ✓ WATCHING" } else { "" };
+                    let tag = if cfg.watched_chats.contains(&jid) { " (watching)" } else { "" };
                     format!("{i}. {clean}{tag}")
                 })
                 .collect();
             let reply = if lines.is_empty() {
-                "No groups seen yet — once someone messages in the thrift group, try /chats again."
-                    .into()
+                "No groups seen yet.".into()
             } else {
-                format!(
-                    "{}\n\nSend /watch <number> to start watching a group.",
-                    lines.join("\n")
-                )
+                lines.join("\n")
             };
             let _ = ctx.reply(&reply).await;
         }
         "/list" => {
             let wl = store.wishlist.read().await;
             let reply = if wl.items.is_empty() {
-                "No previews saved yet — forward a photo here to add one!".into()
+                "No previews saved.".into()
             } else {
                 wl.items
                     .iter()
                     .enumerate()
                     .map(|(idx, i)| {
-                        let st = if i.claimed { "Claimed ✓" } else { "Waiting" };
+                        let st = if i.claimed { "claimed" } else { "waiting" };
                         format!("{}. {} ({})", idx + 1, i.label, st)
                     })
                     .collect::<Vec<_>>()
@@ -78,7 +81,8 @@ pub async fn handle_self_chat(ctx: &MessageContext, vision: &VisionModel, store:
             store.wishlist.write().await.items.clear();
             store.clear_thumbnails();
             let _ = store.save_wishlist().await;
-            let _ = ctx.reply("All old previews cleared! Ready for the next drop.").await;
+            ui.log("Cleared previews (from phone).");
+            let _ = ctx.reply("Cleared.").await;
         }
         "/on" | "/live" => {
             let word = {
@@ -88,9 +92,8 @@ pub async fn handle_self_chat(ctx: &MessageContext, vision: &VisionModel, store:
                 cfg.reply_text.clone()
             };
             let _ = store.save_config().await;
-            let _ = ctx
-                .reply(&format!("Auto-Reply is ON! I'll reply '{word}' as soon as your item drops."))
-                .await;
+            ui.log(format!("WhatsApp: auto-reply on ('{word}', from phone)."));
+            let _ = ctx.reply(&format!("Auto-reply on ('{word}').")).await;
         }
         "/test" | "/dryrun" => {
             {
@@ -99,23 +102,26 @@ pub async fn handle_self_chat(ctx: &MessageContext, vision: &VisionModel, store:
                 cfg.dry_run = true;
             }
             let _ = store.save_config().await;
-            let _ = ctx
-                .reply("Test Mode ON — I'll spot matches in the app without replying yet.")
-                .await;
+            ui.log("WhatsApp: test mode on (from phone).");
+            let _ = ctx.reply("Test mode on.").await;
         }
         "/off" | "/pause" => {
             store.config.write().await.paused = true;
             let _ = store.save_config().await;
-            let _ = ctx.reply("Paused. Send /on whenever you want to turn it back on.").await;
+            ui.log("Paused all (from phone).");
+            let _ = ctx.reply("Paused.").await;
         }
         "/resume" => {
             store.config.write().await.paused = false;
             let _ = store.save_config().await;
-            let _ = ctx.reply("Resumed!").await;
+            ui.log("Resumed (from phone).");
+            let _ = ctx.reply("Resumed.").await;
         }
-        _ if text.starts_with("/watch ") => toggle_watch(ctx, store, &text[7..], true).await,
-        _ if text.starts_with("/unwatch ") => toggle_watch(ctx, store, &text[9..], false).await,
-        _ if text.starts_with("/remove ") => remove_item(ctx, store, text[8..].trim()).await,
+        _ if text.starts_with("/watch ") => toggle_watch(ctx, store, ui, &text[7..], true).await,
+        _ if text.starts_with("/unwatch ") => toggle_watch(ctx, store, ui, &text[9..], false).await,
+        _ if text.starts_with("/remove ") => {
+            remove_item(ctx, store, ui, text[8..].trim()).await
+        }
         _ => {}
     }
 }
@@ -125,17 +131,18 @@ async fn ingest_photo(
     img_msg: &wa::message::ImageMessage,
     vision: &VisionModel,
     store: &AppStore,
+    ui: &UiBridge,
 ) {
     let bytes = match ctx.client.download(img_msg, DownloadLimits::default()).await {
         Ok(b) => b,
         Err(_) => {
-            let _ = ctx.reply("Couldn't download that photo — try sending it again.").await;
+            let _ = ctx.reply("Couldn't download that photo.").await;
             return;
         }
     };
 
     let Ok(img) = vision::decode_and_trim(&bytes) else {
-        let _ = ctx.reply("Couldn't read that photo — try sending a JPG or PNG.").await;
+        let _ = ctx.reply("Couldn't read that photo.").await;
         return;
     };
 
@@ -156,7 +163,7 @@ async fn ingest_photo(
 
     let Ok(dino) = vision.embed(img).await else {
         store.delete_thumbnail(&id);
-        let _ = ctx.reply("Something went wrong processing that photo — try again.").await;
+        let _ = ctx.reply("Couldn't process that photo.").await;
         return;
     };
 
@@ -169,7 +176,7 @@ async fn ingest_photo(
     let label = {
         let wl = store.wishlist.read().await;
         if caption.is_empty() {
-            format!("Preview #{}", wl.items.len() + 1)
+            format!("Preview {}", wl.items.len() + 1)
         } else {
             caption.to_string()
         }
@@ -188,14 +195,19 @@ async fn ingest_photo(
         });
     }
     let _ = store.save_wishlist().await;
-    let _ = ctx
-        .reply(&format!("Saved '{label}'! I'll watch for it in the drop."))
-        .await;
+    ui.log(format!("Added '{label}' (from WhatsApp)."));
+    let _ = ctx.reply(format!("Saved '{label}'.")).await;
 }
 
-async fn toggle_watch(ctx: &MessageContext, store: &AppStore, arg: &str, watch: bool) {
+async fn toggle_watch(
+    ctx: &MessageContext,
+    store: &AppStore,
+    ui: &UiBridge,
+    arg: &str,
+    watch: bool,
+) {
     let Ok(n) = arg.trim().parse::<usize>() else {
-        let _ = ctx.reply("Send /chats first, then use the number (like /watch 1).").await;
+        let _ = ctx.reply("Use a number from /chats (e.g. /watch 1).").await;
         return;
     };
     let found = {
@@ -213,20 +225,21 @@ async fn toggle_watch(ctx: &MessageContext, store: &AppStore, arg: &str, watch: 
     match found {
         Some(label) => {
             let _ = store.save_config().await;
-            let reply = if watch {
-                format!("Now watching '{label}'!")
+            let msg = if watch {
+                format!("Watching '{label}'.")
             } else {
                 format!("Stopped watching '{label}'.")
             };
-            let _ = ctx.reply(&reply).await;
+            ui.log(msg.clone());
+            let _ = ctx.reply(&msg).await;
         }
         None => {
-            let _ = ctx.reply("Couldn't find that number — send /chats to check.").await;
+            let _ = ctx.reply("Number not found — send /chats to check.").await;
         }
     }
 }
 
-async fn remove_item(ctx: &MessageContext, store: &AppStore, arg: &str) {
+async fn remove_item(ctx: &MessageContext, store: &AppStore, ui: &UiBridge, arg: &str) {
     let removed_label = {
         let mut wl = store.wishlist.write().await;
         if let Ok(n) = arg.parse::<usize>() {
@@ -248,10 +261,11 @@ async fn remove_item(ctx: &MessageContext, store: &AppStore, arg: &str) {
     match removed_label {
         Some(lbl) => {
             let _ = store.save_wishlist().await;
+            ui.log(format!("Removed '{lbl}' (from phone)."));
             let _ = ctx.reply(&format!("Removed '{lbl}'.")).await;
         }
         None => {
-            let _ = ctx.reply("Send /list first, then use the number (like /remove 1).").await;
+            let _ = ctx.reply("Send /list first, then use the number (e.g. /remove 1).").await;
         }
     }
 }

@@ -5,7 +5,7 @@ use crate::{
     store::AppStore,
     vision::{self, VisionModel},
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use whatsapp_rust::download::DownloadLimits;
@@ -33,6 +33,7 @@ pub async fn handle_drop_candidate(
     };
 
     if matcher::is_sold_caption(img_msg.caption.as_deref()) {
+        ui.debug("WhatsApp photo skipped (caption marked sold).");
         return;
     }
 
@@ -40,10 +41,12 @@ pub async fn handle_drop_candidate(
         return;
     }
 
+    let t0 = Instant::now();
     let bytes = match ctx.client.download(img_msg, DownloadLimits::default()).await {
         Ok(b) => b,
         Err(e) => {
             warn!("Failed downloading drop image: {e}");
+            ui.debug(format!("WhatsApp download failed: {e}"));
             return;
         }
     };
@@ -64,6 +67,18 @@ pub async fn handle_drop_candidate(
         if let Ok(q_dino) = vision.embed(img).await {
             let wl = store.wishlist.read().await;
             hit = matcher::match_visual(&q_colour, &q_dino, &wl.items);
+            if hit.is_none() && ui.is_debug() {
+                if let Some((lbl, h, c, d)) =
+                    matcher::closest_scores(q_hash, &q_colour, &q_dino, &wl.items)
+                {
+                    ui.debug(format!(
+                        "WhatsApp miss ({} ms) — closest '{lbl}': hash {h}/64, colour {c:.2}, DINO {d:.2}",
+                        t0.elapsed().as_millis()
+                    ));
+                } else {
+                    ui.debug("WhatsApp photo checked — no active previews saved.");
+                }
+            }
         }
     }
 
@@ -72,12 +87,15 @@ pub async fn handle_drop_candidate(
     };
 
     info!(item = %m.label, reason = %m.reason, dry_run, "DROP MATCHED");
+    ui.debug(format!(
+        "WhatsApp match '{}' ({}) in {} ms",
+        m.label,
+        m.reason,
+        t0.elapsed().as_millis()
+    ));
 
     if dry_run {
-        ui.log(format!(
-            "Spotted '{}' in the drop! (Test Mode — didn't reply)",
-            m.label
-        ));
+        ui.log(format!("WhatsApp: spotted '{}' (test mode).", m.label));
         return;
     }
 
@@ -88,10 +106,10 @@ pub async fn handle_drop_candidate(
     tokio::time::sleep(delay).await;
 
     match ctx.reply_quoting(&reply_text).await {
-        Ok(_) => ui.log(format!("Replied '{reply_text}' to '{}'!", m.label)),
+        Ok(_) => ui.log(format!("WhatsApp: replied '{reply_text}' to '{}'.", m.label)),
         Err(e) => {
             warn!("Failed replying '{reply_text}': {e}");
-            ui.log(format!("Couldn't send reply for '{}'.", m.label));
+            ui.log(format!("WhatsApp: couldn't reply to '{}'.", m.label));
         }
     }
 }
