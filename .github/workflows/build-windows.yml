@@ -1,0 +1,67 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main, v2]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Locate fxc.exe for GPUI D3D11 shaders
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "fxc.exe" -Recurse |
+            Where-Object { $_.FullName -match "\\x64\\" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) {
+            $fxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "fxc.exe" -Recurse |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+          }
+          if (-not $fxc) {
+            throw "fxc.exe not found in Windows Kits"
+          }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using fxc.exe: $($fxc.FullName)"
+
+      - name: Download DINOv2-Small INT8 model
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path models
+          curl.exe -L -f -o models/dinov2_small_int8.onnx `
+            "https://huggingface.co/ipsilondev/dinov2-small-onnx/resolve/main/model_quantized.onnx"
+          Get-Item models/dinov2_small_int8.onnx
+
+      - name: Build single-file Windows EXE
+        run: cargo build --release
+
+      - name: Collect EXE and compiled D3D11 shaders
+        shell: pwsh
+        run: |
+          Copy-Item target/release/thrift-sniper.exe ThriftDropCatcher-v2.exe
+          New-Item -ItemType Directory -Force -Path gpui-shaders | Out-Null
+          Get-ChildItem -Path target/release/build -Filter "*.cso" -Recurse |
+            Where-Object { $_.FullName -match "gpui_renderer_d3d11" } |
+            Copy-Item -Destination gpui-shaders/ -Force -ErrorAction SilentlyContinue
+
+      - name: Upload ThriftDropCatcher-v2.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThriftDropCatcher-v2-Windows
+          path: ThriftDropCatcher-v2.exe
+
+      - name: Upload GPUI shaders (for future local cargo-xwin builds)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-d3d11-shaders
+          path: gpui-shaders/
+          if-no-files-found: ignore

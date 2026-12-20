@@ -1,4 +1,6 @@
+/target
 /data
 /models
 /test_imgs
-/target*.exe
+*.exe
+*.zip
