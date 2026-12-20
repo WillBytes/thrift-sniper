@@ -80,12 +80,23 @@ fn main() -> Result<()> {
                     }
                 });
 
-                if let Err(e) =
-                    run_whatsapp(bg_vision, bg_store, bg_bridge.clone(), &db_path).await
-                {
-                    error!("WhatsApp bot stopped: {e}");
-                    bg_bridge.log(format!("WhatsApp error: {e}"));
-                }
+                let wa_v = bg_vision.clone();
+                let wa_s = bg_store.clone();
+                let wa_b = bg_bridge.clone();
+                tokio::spawn(async move {
+                    match run_whatsapp(wa_v, wa_s, wa_b.clone(), &db_path).await {
+                        Ok(()) => {
+                            error!("WhatsApp session ended.");
+                            wa_b.log("WhatsApp stopped — reopen the app to link again.");
+                        }
+                        Err(e) => {
+                            error!("WhatsApp bot stopped: {e}");
+                            wa_b.log(format!("WhatsApp error: {e}"));
+                        }
+                    }
+                });
+                
+                std::future::pending::<()>().await;
             });
         })?;
 

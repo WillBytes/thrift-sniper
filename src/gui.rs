@@ -432,7 +432,19 @@ impl DropCatcherView {
         });
     }
 
-    fn toggle_pause(&self, paused: bool) {
+    fn toggle_pause(&self, paused: bool, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.store.config.try_write() {
+            cfg.paused = paused;
+            drop(cfg);
+            let store = self.store.clone();
+            self.rt.spawn(async move {
+                let _ = store.save_config().await;
+            });
+            self.bridge.log(if paused { "Paused all." } else { "Resumed." });
+            cx.notify();
+            return;
+        }
+
         let store = self.store.clone();
         let bridge = self.bridge.clone();
         self.rt.spawn(async move {
@@ -620,9 +632,9 @@ impl DropCatcherView {
             .child(
                 Button::new("btn-global-pause")
                     .label(if paused { "Resume all" } else { "Pause all" })
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.toggle_pause(!paused);
-                    })),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_pause(!paused, cx);
+                    }))
             )
             .child(
                 div()
