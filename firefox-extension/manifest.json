@@ -2,7 +2,16 @@
   "manifest_version": 3,
   "name": "Thrift Drop Catcher (Instagram)",
   "version": "1.0.0",
-  "description": "Spots saved thrift drop previews on Instagram using your local Thrift Drop Catcher app.",
+  "description": "Matches saved thrift drop previews on Instagram using your local Thrift Drop Catcher app.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "thrift-drop-catcher@willbytes.dev",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
   "permissions": [],
   "host_permissions": [
     "https://www.instagram.com/*",
