@@ -139,6 +139,11 @@ impl UiBridge {
         self.inner.lock().unwrap().logs.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn logs(&self) -> Vec<String> {
+        self.inner.lock().unwrap().logs.iter().cloned().collect()
+    }
+
     fn push_log(s: &mut SharedUiState, msg: impl Into<String>) {
         if s.logs.len() >= MAX_LOGS {
             s.logs.pop_front();
@@ -238,7 +243,7 @@ impl DropCatcherView {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 let word = state.read(cx).value().trim().to_string();
                 if !word.is_empty() {
-                    this.save_wa_reply(word);
+                    this.save_wa_reply(word, cx);
                 }
             }
         });
@@ -247,7 +252,7 @@ impl DropCatcherView {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 let word = state.read(cx).value().trim().to_string();
                 if !word.is_empty() {
-                    this.save_ig_reply(word);
+                    this.save_ig_reply(word, cx);
                 }
             }
         });
@@ -275,6 +280,13 @@ impl DropCatcherView {
             _wa_sub,
             _ig_sub,
         }
+    }
+
+    fn persist_config_bg(&self) {
+        let store = self.store.clone();
+        self.rt.spawn(async move {
+            let _ = store.save_config().await;
+        });
     }
 
     fn run_self_test(&self) {
@@ -340,17 +352,6 @@ impl DropCatcherView {
                     .unwrap_or("Saved Item")
                     .replace(['_', '-'], " ");
 
-                let Ok(bytes) = std::fs::read(&path) else {
-                    bridge.log("Couldn't open that file.");
-                    return;
-                };
-                let Ok(img) = vision::decode_and_trim(&bytes) else {
-                    bridge.log("Couldn't read that photo (use JPG or PNG).");
-                    return;
-                };
-
-                let dhash = phash::dhash(&img);
-                let colour_hist = colour::extract_center_histogram(&img);
                 let id = format!(
                     "w{}",
                     SystemTime::now()
@@ -360,7 +361,28 @@ impl DropCatcherView {
                         % 10_000_000_000
                 );
 
-                store.save_thumbnail(&id, &img);
+                // Decode, hash, colour, and save thumbnail on Tokio's blocking pool
+                let id_c = id.clone();
+                let store_c = store.clone();
+                let prepped = tokio::task::spawn_blocking(move || {
+                    let bytes = std::fs::read(&path).map_err(|_| "Couldn't open that file.")?;
+                    let img = vision::decode_and_trim(&bytes)
+                        .map_err(|_| "Couldn't read that photo (use JPG or PNG).")?;
+                    let dhash = phash::dhash(&img);
+                    let colour_hist = colour::extract_center_histogram(&img);
+                    store_c.save_thumbnail(&id_c, &img);
+                    Ok::<_, &'static str>((img, dhash, colour_hist))
+                })
+                    .await;
+
+                let (img, dhash, colour_hist) = match prepped {
+                    Ok(Ok(triple)) => triple,
+                    Ok(Err(msg)) => {
+                        bridge.log(msg);
+                        return;
+                    }
+                    Err(_) => return,
+                };
 
                 let Ok(dino) = vision.embed(img).await else {
                     store.delete_thumbnail(&id);
@@ -394,7 +416,21 @@ impl DropCatcherView {
         }
     }
 
-    fn toggle_wa_mode(&self, dry_run: bool) {
+    fn toggle_wa_mode(&self, dry_run: bool, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.store.config.try_write() {
+            cfg.dry_run = dry_run;
+            cfg.paused = false;
+            let word = cfg.reply_text.clone();
+            drop(cfg);
+            self.persist_config_bg();
+            if dry_run {
+                self.bridge.log("WhatsApp: test mode on.");
+            } else {
+                self.bridge.log(format!("WhatsApp: auto-reply on ('{word}')."));
+            }
+            cx.notify();
+            return;
+        }
         let store = self.store.clone();
         let bridge = self.bridge.clone();
         self.rt.spawn(async move {
@@ -413,7 +449,21 @@ impl DropCatcherView {
         });
     }
 
-    fn toggle_ig_mode(&self, enabled: bool) {
+    fn toggle_ig_mode(&self, enabled: bool, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.store.config.try_write() {
+            cfg.ig_auto_comment = enabled;
+            cfg.paused = false;
+            let word = cfg.ig_reply_text.clone();
+            drop(cfg);
+            self.persist_config_bg();
+            if enabled {
+                self.bridge.log(format!("Instagram: auto-comment on ('{word}')."));
+            } else {
+                self.bridge.log("Instagram: test mode on.");
+            }
+            cx.notify();
+            return;
+        }
         let store = self.store.clone();
         let bridge = self.bridge.clone();
         self.rt.spawn(async move {
@@ -436,15 +486,11 @@ impl DropCatcherView {
         if let Ok(mut cfg) = self.store.config.try_write() {
             cfg.paused = paused;
             drop(cfg);
-            let store = self.store.clone();
-            self.rt.spawn(async move {
-                let _ = store.save_config().await;
-            });
+            self.persist_config_bg();
             self.bridge.log(if paused { "Paused all." } else { "Resumed." });
             cx.notify();
             return;
         }
-
         let store = self.store.clone();
         let bridge = self.bridge.clone();
         self.rt.spawn(async move {
@@ -454,7 +500,18 @@ impl DropCatcherView {
         });
     }
 
-    fn save_wa_reply(&self, word: String) {
+    fn save_wa_reply(&self, word: String, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.store.config.try_write() {
+            if cfg.reply_text == word {
+                return;
+            }
+            cfg.reply_text = word.clone();
+            drop(cfg);
+            self.persist_config_bg();
+            self.bridge.log(format!("WhatsApp reply set to '{word}'."));
+            cx.notify();
+            return;
+        }
         let store = self.store.clone();
         let bridge = self.bridge.clone();
         self.rt.spawn(async move {
@@ -474,7 +531,18 @@ impl DropCatcherView {
         });
     }
 
-    fn save_ig_reply(&self, word: String) {
+    fn save_ig_reply(&self, word: String, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.store.config.try_write() {
+            if cfg.ig_reply_text == word {
+                return;
+            }
+            cfg.ig_reply_text = word.clone();
+            drop(cfg);
+            self.persist_config_bg();
+            self.bridge.log(format!("Instagram comment set to '{word}'."));
+            cx.notify();
+            return;
+        }
         let store = self.store.clone();
         let bridge = self.bridge.clone();
         self.rt.spawn(async move {
@@ -494,30 +562,46 @@ impl DropCatcherView {
         });
     }
 
-    fn set_speed(&self, fast: bool) {
+    fn set_speed(&self, min_ms: u64, max_ms: u64, label: &'static str, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.store.config.try_write() {
+            cfg.min_delay_ms = min_ms;
+            cfg.max_delay_ms = max_ms;
+            drop(cfg);
+            self.persist_config_bg();
+            self.bridge.log(format!("Speed: {label}."));
+            cx.notify();
+            return;
+        }
         let store = self.store.clone();
         let bridge = self.bridge.clone();
         self.rt.spawn(async move {
             {
                 let mut cfg = store.config.write().await;
-                if fast {
-                    cfg.min_delay_ms = 400;
-                    cfg.max_delay_ms = 900;
-                } else {
-                    cfg.min_delay_ms = 1500;
-                    cfg.max_delay_ms = 2500;
-                }
+                cfg.min_delay_ms = min_ms;
+                cfg.max_delay_ms = max_ms;
             }
             let _ = store.save_config().await;
-            bridge.log(if fast {
-                "Speed: Quick."
-            } else {
-                "Speed: Natural."
-            });
+            bridge.log(format!("Speed: {label}."));
         });
     }
 
-    fn toggle_chat(&self, jid: String, label: String, now_watched: bool) {
+    fn toggle_chat(&self, jid: String, label: String, now_watched: bool, cx: &mut Context<Self>) {
+        if let Ok(mut cfg) = self.store.config.try_write() {
+            if now_watched {
+                cfg.watched_chats.insert(jid);
+            } else {
+                cfg.watched_chats.remove(&jid);
+            }
+            drop(cfg);
+            self.persist_config_bg();
+            self.bridge.log(if now_watched {
+                format!("Watching '{label}'.")
+            } else {
+                format!("Stopped watching '{label}'.")
+            });
+            cx.notify();
+            return;
+        }
         let store = self.store.clone();
         let bridge = self.bridge.clone();
         self.rt.spawn(async move {
@@ -634,7 +718,7 @@ impl DropCatcherView {
                     .label(if paused { "Resume all" } else { "Pause all" })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_pause(!paused, cx);
-                    }))
+                    })),
             )
             .child(
                 div()
@@ -753,7 +837,9 @@ impl DropCatcherView {
         logs: Vec<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_fast = min_delay_ms < 1000;
+        let is_instant = min_delay_ms == 0;
+        let is_fast = min_delay_ms > 0 && min_delay_ms < 1000;
+        let is_natural = min_delay_ms >= 1000;
         let mut col = div().flex().flex_col().gap_4();
 
         col = col.child(
@@ -789,8 +875,8 @@ impl DropCatcherView {
                             } else {
                                 "Switch WhatsApp to test mode"
                             })
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.toggle_wa_mode(!dry_run);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_wa_mode(!dry_run, cx);
                             })),
                     ),
                 )
@@ -806,7 +892,7 @@ impl DropCatcherView {
                                 .text_color(rgb(TEXT_MUTED))
                                 .child("WhatsApp message:"),
                         )
-                        .child(div().w(px(170.)).child(Input::new(&self.wa_reply_input)))
+                        .child(div().w(px(160.)).child(Input::new(&self.wa_reply_input)))
                         .child(
                             Button::new("btn-save-wa")
                                 .label("Save")
@@ -814,12 +900,35 @@ impl DropCatcherView {
                                     let word =
                                         this.wa_reply_input.read(cx).value().trim().to_string();
                                     if !word.is_empty() {
-                                        this.save_wa_reply(word);
+                                        this.save_wa_reply(word, cx);
                                     }
                                 })),
                         )
-                        .child(div().w_4())
+                        .child(div().w_3())
                         .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("Speed:"))
+                        .child(
+                            div()
+                                .id("speed-instant")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(if is_instant {
+                                    rgb(ACCENT_GREEN_BG)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .text_color(if is_instant {
+                                    rgb(ACCENT_GREEN)
+                                } else {
+                                    rgb(TEXT_MUTED)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_speed(0, 0, "Instant", cx);
+                                }))
+                                .child("Instant"),
+                        )
                         .child(
                             div()
                                 .id("speed-fast")
@@ -838,7 +947,9 @@ impl DropCatcherView {
                                 } else {
                                     rgb(TEXT_MUTED)
                                 })
-                                .on_click(cx.listener(|this, _, _, _| this.set_speed(true)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_speed(400, 900, "Quick", cx);
+                                }))
                                 .child("Quick"),
                         )
                         .child(
@@ -849,17 +960,19 @@ impl DropCatcherView {
                                 .rounded_md()
                                 .cursor_pointer()
                                 .text_xs()
-                                .bg(if !is_fast {
+                                .bg(if is_natural {
                                     rgb(ACCENT_GREEN_BG)
                                 } else {
                                     rgb(BG_ELEVATED)
                                 })
-                                .text_color(if !is_fast {
+                                .text_color(if is_natural {
                                     rgb(ACCENT_GREEN)
                                 } else {
                                     rgb(TEXT_MUTED)
                                 })
-                                .on_click(cx.listener(|this, _, _, _| this.set_speed(false)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_speed(1500, 2500, "Natural", cx);
+                                }))
                                 .child("Natural"),
                         ),
                 ),
@@ -933,8 +1046,8 @@ impl DropCatcherView {
                         } else {
                             rgb(BG_ELEVATED)
                         })
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.toggle_chat(jid_c.clone(), lbl_c.clone(), !is_on);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_chat(jid_c.clone(), lbl_c.clone(), !is_on, cx);
                         }))
                         .child(div().text_sm().child(label))
                         .child(
@@ -1007,8 +1120,8 @@ impl DropCatcherView {
                                 } else {
                                     "Turn Instagram auto-comment on"
                                 })
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.toggle_ig_mode(!ig_auto);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_ig_mode(!ig_auto, cx);
                                 })),
                         ),
                     )
@@ -1036,7 +1149,7 @@ impl DropCatcherView {
                                             .trim()
                                             .to_string();
                                         if !word.is_empty() {
-                                            this.save_ig_reply(word);
+                                            this.save_ig_reply(word, cx);
                                         }
                                     })),
                             ),
@@ -1457,7 +1570,8 @@ fn step_line(num: &'static str, text: &'static str) -> Div {
 }
 
 fn save_qr_png(data: &str, path: &PathBuf) -> anyhow::Result<()> {
-    let code = QrCode::new(data.as_bytes())?;
+    let code = QrCode::new(data.as_bytes())
+        .map_err(|e| anyhow::anyhow!("QR generation failed: {e:?}"))?;
     let w = code.width();
     let colors = code.to_colors();
     let quiet = 4usize;

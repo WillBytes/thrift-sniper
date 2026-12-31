@@ -63,7 +63,7 @@ fn main() -> Result<()> {
 
     if args.len() == 4 && args[1] == "--test" {
         let rt = tokio::runtime::Runtime::new()?;
-        let vision = VisionModel::spawn(4)?;
+        let vision = VisionModel::spawn()?;
         rt.block_on(run_offline_test(
             &vision,
             Path::new(&args[2]),
@@ -72,7 +72,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let vision = VisionModel::spawn(4)?;
+    let vision = VisionModel::spawn()?;
     let store = AppStore::open(&data_dir)?;
     let bridge = UiBridge::new(data_dir.clone());
     let ig_dispatcher = IgDispatcher::new();
@@ -148,9 +148,10 @@ async fn run_whatsapp(
                 ui.set_qr(code);
             }
         })
-        .on_connected(move |_client| {
+        .on_connected(move |client| {
             let ui = ui_conn.clone();
             async move {
+                let _ = client.presence().set_available().await;
                 info!("Connected to WhatsApp!");
                 ui.set_connected();
             }
@@ -161,63 +162,60 @@ async fn run_whatsapp(
             let seen = seen_msg.clone();
             let ui = ui_msg.clone();
 
+            // Spawn every incoming message concurrently so multi-photo drop albums
+            // process in parallel across all CPU cores without blocking each other!
             async move {
-                let chat_jid = ctx.info.source.chat.to_string();
-                let sender_jid = ctx.info.source.sender.to_string();
-                let is_from_me = ctx.info.source.is_from_me;
-                let is_group = chat_jid.ends_with("@g.us");
+                tokio::spawn(async move {
+                    let chat_jid = ctx.info.source.chat.to_string();
+                    let sender_jid = ctx.info.source.sender.to_string();
+                    let is_from_me = ctx.info.source.is_from_me;
+                    let is_group = chat_jid.ends_with("@g.us");
 
-                let base = ctx.message.get_base_message();
-                let has_img = base.image_message.as_option().is_some();
-                let text = base.text_content();
+                    let base = ctx.message.get_base_message();
+                    let has_img = base.image_message.as_option().is_some();
+                    let text = base.text_content();
 
-                let chat_user = chat_jid.split([':', '@']).next();
-                let sender_user = sender_jid.split([':', '@']).next();
+                    let chat_user = chat_jid.split([':', '@']).next();
+                    let sender_user = sender_jid.split([':', '@']).next();
 
-                let (saved_self, dry_run, is_watched) = {
-                    let cfg = store.config.read().await;
-                    (
-                        cfg.self_chat_jid.clone(),
-                        cfg.dry_run,
-                        cfg.watched_chats.contains(&chat_jid),
-                    )
-                };
+                    let (saved_self, dry_run, is_watched) = {
+                        let cfg = store.config.read().await;
+                        (
+                            cfg.self_chat_jid.clone(),
+                            cfg.dry_run,
+                            cfg.watched_chats.contains(&chat_jid),
+                        )
+                    };
 
-                // Self-chat if:
-                // 1) chat user matches sender user, OR
-                // 2) chat matches saved self_chat_jid (handles LID vs Phone Number), OR
-                // 3) she sent a /command in a non-group chat (auto-learns her self_chat_jid!)
-                let sent_cmd = is_from_me && !is_group && text.is_some_and(is_bot_command);
-                let is_self_chat = is_from_me
-                    && !is_group
-                    && (chat_user == sender_user
-                    || saved_self.as_deref() == Some(chat_jid.as_str())
-                    || sent_cmd);
+                    let sent_cmd = is_from_me && !is_group && text.is_some_and(is_bot_command);
+                    let is_self_chat = is_from_me
+                        && !is_group
+                        && (chat_user == sender_user
+                        || saved_self.as_deref() == Some(chat_jid.as_str())
+                        || sent_cmd);
 
-                if is_self_chat && saved_self.as_deref() != Some(chat_jid.as_str()) {
-                    store.config.write().await.self_chat_jid = Some(chat_jid.clone());
-                    let _ = store.save_config().await;
-                }
+                    if is_self_chat && saved_self.as_deref() != Some(chat_jid.as_str()) {
+                        store.config.write().await.self_chat_jid = Some(chat_jid.clone());
+                        let _ = store.save_config().await;
+                    }
 
-                ui.debug(format!(
-                    "WA msg: chat={chat_jid} from_me={is_from_me} self={is_self_chat} watched={is_watched} img={has_img} ephem={}",
-                    ctx.message.is_ephemeral()
-                ));
+                    ui.debug(format!(
+                        "WA msg: chat={chat_jid} from_me={is_from_me} self={is_self_chat} watched={is_watched} img={has_img} ephem={}",
+                        ctx.message.is_ephemeral()
+                    ));
 
-                if is_self_chat {
-                    ingest::handle_self_chat(&ctx, &vision, &store, &ui).await;
-                    return;
-                }
+                    if is_self_chat {
+                        ingest::handle_self_chat(&ctx, &vision, &store, &ui).await;
+                        return;
+                    }
 
-                record_readable_chat(&ctx, &store, &chat_jid).await;
+                    if !is_from_me || dry_run {
+                        responder::handle_drop_candidate(&ctx, &vision, &store, &seen, &ui).await;
+                    }
 
-                // In Live mode, never reply to her own messages.
-                // In Test mode, allow scoring her own test photos in a watched group!
-                if is_from_me && !dry_run {
-                    return;
-                }
-
-                responder::handle_drop_candidate(&ctx, &vision, &store, &seen, &ui).await;
+                    // Run group name lookup AFTER drop handling so it never delays a reply
+                    record_readable_chat(&ctx, &store, &chat_jid).await;
+                });
             }
         })
         .build()
@@ -262,8 +260,7 @@ async fn run_offline_test(vision: &VisionModel, preview: &Path, drop: &Path) -> 
         &colour::extract_center_histogram(&img_b),
     );
 
-    let emb_a = vision.embed(img_a).await?;
-    let emb_b = vision.embed(img_b).await?;
+    let (emb_a, emb_b) = tokio::try_join!(vision.embed(img_a), vision.embed(img_b))?;
     let dino_sim: f32 = emb_a.iter().zip(emb_b.iter()).map(|(x, y)| x * y).sum();
 
     println!("--- Offline Match Test ({:?}) ---", t0.elapsed());

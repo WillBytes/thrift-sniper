@@ -38,7 +38,6 @@
         const node = edges[0].node;
         const caption = node.edge_media_to_caption?.edges?.[0]?.node?.text || null;
 
-        // Collect every slide in a carousel, or just the single post image
         const children = node.edge_sidecar_to_children?.edges;
         const imageUrls =
             children && children.length > 0
@@ -78,53 +77,57 @@
         const post = await fetchLatestPost(job.username);
         if (!post || post.imageUrls.length === 0) return;
 
-        for (let i = 0; i < post.imageUrls.length; i++) {
-            const imgUrl = post.imageUrls[i];
-            let base64;
-            try {
-                base64 = await imageToBase64(imgUrl);
-            } catch {
-                continue;
-            }
+        // Fetch & score ALL carousel slides concurrently across Rust's multi-core worker pool!
+        let commented = false;
 
-            const resp = await fetch(`${BASE_URL}/drop`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    event_id: `${post.mediaId}_${i}`,
-                    account: `@${job.username}`,
-                    caption: post.caption,
-                    post_url: post.postUrl,
-                    image_base64: base64,
-                }),
-            });
-            if (!resp.ok) continue;
+        await Promise.all(
+            post.imageUrls.map(async (imgUrl, i) => {
+                try {
+                    const base64 = await imageToBase64(imgUrl);
+                    if (commented) return;
 
-            const data = await resp.json();
-            if (!data.matched) continue;
+                    const resp = await fetch(`${BASE_URL}/drop`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            event_id: `${post.mediaId}_${i}`,
+                            account: `@${job.username}`,
+                            caption: post.caption,
+                            post_url: post.postUrl,
+                            image_base64: base64,
+                        }),
+                    });
+                    if (!resp.ok || commented) return;
 
-            const label = data.label || "Saved item";
-            const reply = data.reply_text || "Quero";
+                    const data = await resp.json();
+                    if (!data.matched || commented) return;
+                    commented = true;
 
-            if (data.auto_comment) {
-                await sleep(Math.max(150, data.delay_ms || 400));
-                const posted = await postDirectComment(post.mediaId, reply);
-                await fetch(`${BASE_URL}/confirmed`, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ label, reply_text: reply, posted }),
-                }).catch(() => {});
+                    const label = data.label || "Saved item";
+                    const reply = data.reply_text || "Quero";
 
-                // If direct comment ever fails, open the post tab so she can paste immediately
-                if (!posted) {
-                    window.open(post.postUrl, "_blank");
+                    if (data.auto_comment) {
+                        if (data.delay_ms > 0) {
+                            await sleep(data.delay_ms);
+                        }
+                        const posted = await postDirectComment(post.mediaId, reply);
+                        await fetch(`${BASE_URL}/confirmed`, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ label, reply_text: reply, posted }),
+                        }).catch(() => {});
+
+                        if (!posted) {
+                            window.open(post.postUrl, "_blank");
+                        }
+                    }
+                } catch {
+                    // Ignore individual slide network errors
                 }
-            }
-            return; // Found the match in this post — done!
-        }
+            })
+        );
     }
 
-    // Instant local long-poll loop (zero network requests to Instagram while waiting)
     async function longPollLoop() {
         while (true) {
             try {
@@ -132,16 +135,14 @@
                 if (resp.status === 200) {
                     const job = await resp.json();
                     if (job && job.username) {
-                        await handleJob(job);
+                        handleJob(job); // Non-blocking: immediately keep listening for next drop
                     }
                 } else if (resp.status === 204) {
-                    // Normal 25s timeout — reconnect immediately
                     continue;
                 } else {
                     await sleep(2000);
                 }
             } catch {
-                // Desktop app isn't open yet — retry gently
                 await sleep(3000);
             }
         }

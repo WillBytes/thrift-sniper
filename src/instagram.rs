@@ -75,7 +75,7 @@ impl IgDispatcher {
         job_id
     }
 
-    async fn wait_next(&self, timeout: Duration) -> Option<FetchJob> {
+    pub(crate) async fn wait_next(&self, timeout: Duration) -> Option<FetchJob> {
         if let Some(job) = self.jobs.lock().await.pop_front() {
             return Some(job);
         }
@@ -98,7 +98,6 @@ pub struct IosNotifyRequest {
     pub token: Option<String>,
     pub title: Option<String>,
     pub body: Option<String>,
-    /// Optional explicit username if she wants to hardcode a shop in a Shortcut.
     pub username: Option<String>,
 }
 
@@ -139,12 +138,12 @@ impl FirefoxDropResponse {
     }
 }
 
-pub async fn serve(
+pub(crate) fn build_app(
     vision: VisionModel,
     store: AppStore,
     ui: UiBridge,
     dispatcher: IgDispatcher,
-) -> Result<()> {
+) -> Router {
     let state = IgState {
         vision,
         store,
@@ -153,7 +152,7 @@ pub async fn serve(
         seen_ids: Arc::new(Mutex::new(HashSet::new())),
     };
 
-    let app = Router::new()
+    Router::new()
         .route("/instagram/status", get(status_handler))
         .route("/instagram/notify", post(ios_notify_handler))
         .route("/instagram/notify", options(cors_preflight))
@@ -163,9 +162,16 @@ pub async fn serve(
         .route("/instagram/drop", options(cors_preflight))
         .route("/instagram/confirmed", post(confirmed_handler))
         .route("/instagram/confirmed", options(cors_preflight))
-        .with_state(state);
+        .with_state(state)
+}
 
-    // Bind 0.0.0.0 so her iPhone on home Wi-Fi / Tailscale can send the iOS 27 trigger
+pub async fn serve(
+    vision: VisionModel,
+    store: AppStore,
+    ui: UiBridge,
+    dispatcher: IgDispatcher,
+) -> Result<()> {
+    let app = build_app(vision, store, ui, dispatcher);
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8090").await?;
     info!("Instagram bridge listening on 0.0.0.0:8090");
     axum::serve(listener, app).await?;
@@ -214,7 +220,6 @@ async fn status_handler(State(state): State<IgState>) -> impl IntoResponse {
     (StatusCode::OK, cors_headers(), Json(body))
 }
 
-/// Receives the silent iOS 27 Shortcut notification ping from her iPhone.
 async fn ios_notify_handler(
     State(state): State<IgState>,
     headers: HeaderMap,
@@ -229,11 +234,19 @@ async fn ios_notify_handler(
 
     if supplied != Some(expected.as_str()) {
         state.ui.debug("iOS notify rejected (invalid code).");
-        return (StatusCode::UNAUTHORIZED, cors_headers(), Json(serde_json::json!({ "ok": false })));
+        return (
+            StatusCode::UNAUTHORIZED,
+            cors_headers(),
+            Json(serde_json::json!({ "ok": false })),
+        );
     }
 
     if state.store.config.read().await.paused {
-        return (StatusCode::OK, cors_headers(), Json(serde_json::json!({ "ok": true, "skipped": "paused" })));
+        return (
+            StatusCode::OK,
+            cors_headers(),
+            Json(serde_json::json!({ "ok": true, "skipped": "paused" })),
+        );
     }
 
     let title = req.title.as_deref().unwrap_or("").trim();
@@ -242,7 +255,11 @@ async fn ios_notify_handler(
 
     if SKIP_NOTIF_WORDS.iter().any(|w| combined_lower.contains(w)) {
         state.ui.debug(format!("iOS notification ignored (not a post): {body}"));
-        return (StatusCode::OK, cors_headers(), Json(serde_json::json!({ "ok": true, "skipped": "non_post" })));
+        return (
+            StatusCode::OK,
+            cors_headers(),
+            Json(serde_json::json!({ "ok": true, "skipped": "non_post" })),
+        );
     }
 
     let username = req
@@ -252,13 +269,21 @@ async fn ios_notify_handler(
         .or_else(|| extract_username(title, body));
 
     let Some(username) = username else {
-        state.ui.debug(format!("iOS notification had no shop handle: title='{title}' body='{body}'"));
-        return (StatusCode::OK, cors_headers(), Json(serde_json::json!({ "ok": true, "skipped": "no_handle" })));
+        state.ui.debug(format!(
+            "iOS notification had no shop handle: title='{title}' body='{body}'"
+        ));
+        return (
+            StatusCode::OK,
+            cors_headers(),
+            Json(serde_json::json!({ "ok": true, "skipped": "no_handle" })),
+        );
     };
 
     let job_id = state.dispatcher.enqueue(username.clone()).await;
     info!(username = %username, job_id, "Queued Instagram check from iOS 27 notification");
-    state.ui.debug(format!("iPhone ping -> checking @{username} in Firefox (job #{job_id})."));
+    state
+        .ui
+        .debug(format!("iPhone ping -> checking @{username} in Firefox (job #{job_id})."));
 
     (
         StatusCode::ACCEPTED,
@@ -267,7 +292,6 @@ async fn ios_notify_handler(
     )
 }
 
-/// Long-poll endpoint held open by Firefox (wakes in < 1 ms when iPhone pings).
 async fn next_job_handler(State(state): State<IgState>) -> impl IntoResponse {
     state.ui.mark_firefox_seen();
     match state.dispatcher.wait_next(Duration::from_secs(25)).await {
@@ -328,38 +352,41 @@ async fn drop_handler(
         );
     }
 
-    let b64 = req
-        .image_base64
-        .split(',')
-        .last()
-        .unwrap_or(&req.image_base64)
-        .trim();
+    // Offload base64 + JPEG decode + dHash + colour to Tokio's multi-core blocking pool
+    let raw_b64 = req.image_base64;
+    let decoded = tokio::task::spawn_blocking(move || {
+        let b64 = raw_b64.split(',').last().unwrap_or(&raw_b64).trim();
+        let bytes = B64.decode(b64).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let img = vision::decode_and_trim(&bytes).map_err(|_| StatusCode::OK)?;
+        let dhash = phash::dhash(&img);
+        let colour = colour::extract_center_histogram(&img);
+        Ok::<_, StatusCode>((img, dhash, colour))
+    })
+        .await;
 
-    let Ok(bytes) = B64.decode(b64) else {
-        warn!("Invalid base64 from Firefox extension");
-        return (
-            StatusCode::BAD_REQUEST,
-            cors_headers(),
-            Json(FirefoxDropResponse::no_match()),
-        );
+    let (img, q_hash, q_colour) = match decoded {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(code)) => {
+            if code == StatusCode::BAD_REQUEST {
+                warn!("Invalid base64 from Firefox extension");
+            }
+            return (code, cors_headers(), Json(FirefoxDropResponse::no_match()));
+        }
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                cors_headers(),
+                Json(FirefoxDropResponse::no_match()),
+            );
+        }
     };
 
-    let Ok(img) = vision::decode_and_trim(&bytes) else {
-        return (
-            StatusCode::OK,
-            cors_headers(),
-            Json(FirefoxDropResponse::no_match()),
-        );
-    };
-
-    let q_hash = phash::dhash(&img);
     let mut hit = {
         let wl = state.store.wishlist.read().await;
         matcher::match_exact_hash(q_hash, &wl.items)
     };
 
     if hit.is_none() {
-        let q_colour = colour::extract_center_histogram(&img);
         if let Ok(q_dino) = state.vision.embed(img).await {
             let wl = state.store.wishlist.read().await;
             hit = matcher::match_visual(&q_colour, &q_dino, &wl.items);
@@ -368,14 +395,9 @@ async fn drop_handler(
                     matcher::closest_scores(q_hash, &q_colour, &q_dino, &wl.items)
                 {
                     state.ui.debug(format!(
-                        "IG {} miss ({} ms) — closest '{lbl}': hash {h}/64, colour {c:.2}, DINO {d:.2}",
+                        "IG {} miss ({}ms) — closest '{lbl}': hash {h}/64, colour {c:.2}, DINO {d:.2}",
                         req.account,
                         t0.elapsed().as_millis()
-                    ));
-                } else {
-                    state.ui.debug(format!(
-                        "IG {} checked — no active previews saved.",
-                        req.account
                     ));
                 }
             }
@@ -400,16 +422,26 @@ async fn drop_handler(
         "INSTAGRAM DROP MATCHED"
     );
     state.ui.debug(format!(
-        "IG match '{}' ({}) in {} ms",
+        "IG match '{}' ({}) in {}ms",
         m.label,
         m.reason,
         t0.elapsed().as_millis()
     ));
 
     if ig_auto {
-        if let Err(e) = state.store.mark_claimed(&m.item_id).await {
-            warn!("Failed marking claimed: {e}");
+        // Claim in RAM immediately, persist to disk in background AFTER replying
+        {
+            let mut wl = state.store.wishlist.write().await;
+            if let Some(item) = wl.items.iter_mut().find(|i| i.id == m.item_id) {
+                item.claimed = true;
+            }
         }
+        let store_bg = state.store.clone();
+        tokio::spawn(async move {
+            if let Err(e) = store_bg.save_wishlist().await {
+                warn!("Failed saving claimed state: {e}");
+            }
+        });
     } else {
         state.ui.log(format!(
             "Instagram: spotted '{}' on {} (test mode).",
@@ -430,7 +462,7 @@ async fn drop_handler(
     )
 }
 
-fn clean_handle(raw: &str) -> Option<String> {
+pub(crate) fn clean_handle(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
         .trim_start_matches('@')
@@ -455,14 +487,12 @@ fn clean_handle(raw: &str) -> Option<String> {
     }
 }
 
-fn extract_username(title: &str, body: &str) -> Option<String> {
-    // Format A: Title is the account handle (e.g. title="brechodaana", body="just posted a photo")
+pub(crate) fn extract_username(title: &str, body: &str) -> Option<String> {
     if !title.eq_ignore_ascii_case("instagram") {
         if let Some(tok) = title.split_whitespace().next().and_then(clean_handle) {
             return Some(tok);
         }
     }
-    // Format B: "New post from brechodaana" / "Nova publicação de brechodaana"
     let lower = body.to_lowercase();
     for marker in ["from ", "de "] {
         if let Some(idx) = lower.find(marker) {
@@ -472,6 +502,5 @@ fn extract_username(title: &str, body: &str) -> Option<String> {
             }
         }
     }
-    // Format C: "brechodaana just shared a post" / "brechodaana acabou de publicar"
     body.split_whitespace().next().and_then(clean_handle)
 }
