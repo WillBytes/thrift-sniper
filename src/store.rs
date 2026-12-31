@@ -179,10 +179,6 @@ impl AppStore {
         }
     }
 
-    pub async fn mark_claimed(&self, item_id: &str) -> Result<()> {
-        self.set_claimed(item_id, true).await
-    }
-
     pub async fn set_claimed(&self, item_id: &str, claimed: bool) -> Result<()> {
         {
             let mut wl = self.wishlist.write().await;
