@@ -15,17 +15,24 @@ pub async fn handle_self_chat(
     store: &AppStore,
     ui: &UiBridge,
 ) {
-    if let Some(img_msg) = ctx.message.image_message.as_option() {
-        ingest_photo(ctx, img_msg, vision, store, ui).await;
+    let base = ctx.message.get_base_message();
+
+    if base.image_message.as_option().is_some() {
+        ingest_photo(ctx, vision, store, ui).await;
         return;
     }
 
-    let Some(raw) = ctx.message.text_content() else {
+    let Some(raw) = base.text_content() else {
         return;
     };
     let text = raw.trim();
 
     match text {
+        "/me" => {
+            let _ = ctx
+                .reply("Got it — this chat is linked for your previews and commands.")
+                .await;
+        }
         "/help" => {
             let msg = [
                 "Commands:",
@@ -128,20 +135,26 @@ pub async fn handle_self_chat(
 
 async fn ingest_photo(
     ctx: &MessageContext,
-    img_msg: &wa::message::ImageMessage,
     vision: &VisionModel,
     store: &AppStore,
     ui: &UiBridge,
 ) {
+    let base = ctx.message.get_base_message();
+    let Some(img_msg) = base.image_message.as_option() else {
+        return;
+    };
+
     let bytes = match ctx.client.download(img_msg, DownloadLimits::default()).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(e) => {
+            ui.debug(format!("Self-chat image download failed: {e}"));
             let _ = ctx.reply("Couldn't download that photo.").await;
             return;
         }
     };
 
     let Ok(img) = vision::decode_and_trim(&bytes) else {
+        ui.debug("Self-chat image decode failed.");
         let _ = ctx.reply("Couldn't read that photo.").await;
         return;
     };
@@ -163,6 +176,7 @@ async fn ingest_photo(
 
     let Ok(dino) = vision.embed(img).await else {
         store.delete_thumbnail(&id);
+        ui.debug("Self-chat DINOv2 embed failed.");
         let _ = ctx.reply("Couldn't process that photo.").await;
         return;
     };

@@ -60,6 +60,8 @@ pub struct WatchConfig {
     pub ig_reply_text: String,
     #[serde(default = "default_token")]
     pub ig_shortcut_token: String,
+    #[serde(default)]
+    pub self_chat_jid: Option<String>,
     pub min_delay_ms: u64,
     pub max_delay_ms: u64,
     #[serde(default)]
@@ -76,6 +78,7 @@ impl Default for WatchConfig {
             ig_auto_comment: false,
             ig_reply_text: default_reply(),
             ig_shortcut_token: default_token(),
+            self_chat_jid: None,
             min_delay_ms: 400,
             max_delay_ms: 900,
             known_chats: BTreeMap::new(),

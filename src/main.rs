@@ -32,6 +32,27 @@ fn data_dir() -> PathBuf {
     PathBuf::from("data")
 }
 
+fn is_bot_command(text: &str) -> bool {
+    let t = text.trim();
+    matches!(
+        t,
+        "/help"
+            | "/me"
+            | "/on"
+            | "/live"
+            | "/test"
+            | "/dryrun"
+            | "/off"
+            | "/pause"
+            | "/resume"
+            | "/list"
+            | "/clear"
+            | "/chats"
+    ) || t.starts_with("/watch ")
+        || t.starts_with("/unwatch ")
+        || t.starts_with("/remove ")
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter("info,ort=warn,wgpu_hal=warn,zbus=error")
@@ -95,7 +116,7 @@ fn main() -> Result<()> {
                         }
                     }
                 });
-                
+
                 std::future::pending::<()>().await;
             });
         })?;
@@ -144,11 +165,44 @@ async fn run_whatsapp(
                 let chat_jid = ctx.info.source.chat.to_string();
                 let sender_jid = ctx.info.source.sender.to_string();
                 let is_from_me = ctx.info.source.is_from_me;
+                let is_group = chat_jid.ends_with("@g.us");
+
+                let base = ctx.message.get_base_message();
+                let has_img = base.image_message.as_option().is_some();
+                let text = base.text_content();
 
                 let chat_user = chat_jid.split([':', '@']).next();
                 let sender_user = sender_jid.split([':', '@']).next();
-                let is_self_chat =
-                    is_from_me && !chat_jid.ends_with("@g.us") && chat_user == sender_user;
+
+                let (saved_self, dry_run, is_watched) = {
+                    let cfg = store.config.read().await;
+                    (
+                        cfg.self_chat_jid.clone(),
+                        cfg.dry_run,
+                        cfg.watched_chats.contains(&chat_jid),
+                    )
+                };
+
+                // Self-chat if:
+                // 1) chat user matches sender user, OR
+                // 2) chat matches saved self_chat_jid (handles LID vs Phone Number), OR
+                // 3) she sent a /command in a non-group chat (auto-learns her self_chat_jid!)
+                let sent_cmd = is_from_me && !is_group && text.is_some_and(is_bot_command);
+                let is_self_chat = is_from_me
+                    && !is_group
+                    && (chat_user == sender_user
+                    || saved_self.as_deref() == Some(chat_jid.as_str())
+                    || sent_cmd);
+
+                if is_self_chat && saved_self.as_deref() != Some(chat_jid.as_str()) {
+                    store.config.write().await.self_chat_jid = Some(chat_jid.clone());
+                    let _ = store.save_config().await;
+                }
+
+                ui.debug(format!(
+                    "WA msg: chat={chat_jid} from_me={is_from_me} self={is_self_chat} watched={is_watched} img={has_img} ephem={}",
+                    ctx.message.is_ephemeral()
+                ));
 
                 if is_self_chat {
                     ingest::handle_self_chat(&ctx, &vision, &store, &ui).await;
@@ -157,7 +211,9 @@ async fn run_whatsapp(
 
                 record_readable_chat(&ctx, &store, &chat_jid).await;
 
-                if is_from_me {
+                // In Live mode, never reply to her own messages.
+                // In Test mode, allow scoring her own test photos in a watched group!
+                if is_from_me && !dry_run {
                     return;
                 }
 

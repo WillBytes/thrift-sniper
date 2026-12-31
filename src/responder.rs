@@ -28,7 +28,9 @@ pub async fn handle_drop_candidate(
         (cfg.dry_run, cfg.reply_text.clone(), cfg.jitter_delay())
     };
 
-    let Some(img_msg) = ctx.message.image_message.as_option() else {
+    // Unwrap ephemeral / view-once / edited containers before reading image_message
+    let base = ctx.message.get_base_message();
+    let Some(img_msg) = base.image_message.as_option() else {
         return;
     };
 
@@ -53,6 +55,7 @@ pub async fn handle_drop_candidate(
 
     let Ok(img) = vision::decode_and_trim(&bytes) else {
         warn!("Failed decoding drop image");
+        ui.debug("WhatsApp image decode failed.");
         return;
     };
 
