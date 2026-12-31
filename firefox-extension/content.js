@@ -77,7 +77,7 @@
         const post = await fetchLatestPost(job.username);
         if (!post || post.imageUrls.length === 0) return;
 
-        // Fetch & score ALL carousel slides concurrently across Rust's multi-core worker pool!
+        // Fetch & score ALL carousel slides concurrently across Rust's multicore worker pool!
         let commented = false;
 
         await Promise.all(
@@ -129,23 +129,20 @@
     }
 
     async function longPollLoop() {
-        while (true) {
-            try {
-                const resp = await fetch(`${BASE_URL}/next-job`);
-                if (resp.status === 200) {
-                    const job = await resp.json();
-                    if (job && job.username) {
-                        handleJob(job); // Non-blocking: immediately keep listening for next drop
-                    }
-                } else if (resp.status === 204) {
-                    continue;
-                } else {
-                    await sleep(2000);
+        try {
+            const resp = await fetch(`${BASE_URL}/next-job`);
+            if (resp.status === 200) {
+                const job = await resp.json();
+                if (job && job.username) {
+                    handleJob(job).catch(() => {});
                 }
-            } catch {
-                await sleep(3000);
+            } else if (resp.status !== 204) {
+                await sleep(2000);
             }
+        } catch {
+            await sleep(3000);
         }
+        setTimeout(longPollLoop, 0);
     }
 
     longPollLoop();
