@@ -19,7 +19,6 @@ const INPUT_SIZE: u32 = 224;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const INV_STD: [f32; 3] = [1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225];
 
-/// Decode JPEG/PNG/WebP once and strip solid letterbox bars without cloning when unnecessary.
 pub fn decode_and_trim(bytes: &[u8]) -> Result<RgbImage> {
     let img = image::load_from_memory(bytes)?.into_rgb8();
     Ok(trim_bars(img))
@@ -64,7 +63,7 @@ struct EmbedJob {
     reply: oneshot::Sender<Result<Vec<f32>>>,
 }
 
-/// Multi-core ONNX worker pool (round-robin dispatch across dedicated OS threads).
+/// Multi-core ONNX worker pool sharing a single process-wide ORT Environment.
 #[derive(Clone)]
 pub struct VisionModel {
     workers: Arc<Vec<mpsc::Sender<EmbedJob>>>,
@@ -72,13 +71,19 @@ pub struct VisionModel {
 }
 
 impl VisionModel {
-    /// Auto-scales worker count & intra-op threads to the host CPU and pre-warms ONNX arenas.
     pub fn spawn() -> Result<Self> {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
         let num_workers = (cores / 4).clamp(2, 4);
         let intra_threads = (cores / num_workers).clamp(2, 6);
+
+        // Single ORT Environment shared across all worker sessions
+        let env = Arc::new(
+            ort::init()
+                .build()
+                .map_err(|e| anyhow::anyhow!("ORT env init failed: {e}"))?,
+        );
 
         info!(
             cores,
@@ -90,16 +95,17 @@ impl VisionModel {
         let mut workers = Vec::with_capacity(num_workers);
 
         for idx in 0..num_workers {
+            let env_w = Arc::clone(&env);
             let (tx, mut rx) = mpsc::channel::<EmbedJob>(32);
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
 
             std::thread::Builder::new()
                 .name(format!("dinov2-worker-{idx}"))
                 .spawn(move || {
-                    let (_env, mut session) = match load_session(intra_threads) {
-                        Ok(pair) => {
+                    let mut session = match load_session(&env_w, intra_threads) {
+                        Ok(s) => {
                             let _ = ready_tx.send(Ok(()));
-                            pair
+                            s
                         }
                         Err(e) => {
                             let _ = ready_tx.send(Err(e));
@@ -107,7 +113,7 @@ impl VisionModel {
                         }
                     };
 
-                    // Pre-warm BFCArena & CPU caches at startup so the first real drop is instant
+                    // Pre-warm BFCArena & CPU caches so the first real drop is instant
                     let warmup = RgbImage::from_pixel(32, 32, Rgb([128, 128, 128]));
                     let _ = embed_rgb(&mut session, &warmup);
 
@@ -140,27 +146,20 @@ impl VisionModel {
     }
 }
 
-fn load_session(threads: usize) -> Result<(Environment, Session)> {
-    let env = ort::init()
-        .build()
-        .map_err(|e| anyhow::anyhow!("ORT env init failed: {e}"))?;
-
-    let mut builder = Session::builder(&env)
+fn load_session(env: &Environment, threads: usize) -> Result<Session> {
+    let mut builder = Session::builder(env)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .with_intra_threads(threads)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let session = builder
+    builder
         .commit_from_memory(MODEL_BYTES)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-    Ok((env, session))
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn embed_rgb(session: &mut Session, img: &RgbImage) -> Result<Vec<f32>> {
-    // Crop centre square FIRST, then resize only that square directly to 224x224
     let (w, h) = img.dimensions();
     let side = w.min(h).max(1);
     let ox = (w - side) / 2;
@@ -168,7 +167,6 @@ fn embed_rgb(session: &mut Session, img: &RgbImage) -> Result<Vec<f32>> {
     let view = image::imageops::crop_imm(img, ox, oy, side, side);
     let resized = image::imageops::resize(&*view, INPUT_SIZE, INPUT_SIZE, FilterType::Triangle);
 
-    // Contiguous planar NCHW fill (auto-vectorizes cleanly with opt-level=3)
     let n = (INPUT_SIZE * INPUT_SIZE) as usize;
     let mut buf = vec![0.0f32; 3 * n];
     let (r_plane, gb) = buf.split_at_mut(n);
